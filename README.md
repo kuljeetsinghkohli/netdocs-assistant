@@ -49,7 +49,7 @@ Network engineers and NOC analysts spend disproportionate time hunting through d
                       ▼
              ┌─────────────────┐
              │  LLM layer      │
-             │  Gemini primary │
+             │  Claude primary │
              │  fallback chain │
              │  extractive mode│
              └────────┬────────┘
@@ -69,7 +69,7 @@ Chunking is structure-aware and specific to each document type, not a fixed-size
 - **Runbooks** (`runbooks/`) — each H2/H3 procedure step becomes its own chunk. A section that exceeds the chunk-size budget is split at paragraph boundaries, never inside a fenced code block, so a multi-line CLI snippet always stays intact in one chunk. The first chunk of every runbook has a compact step table-of-contents appended, so if that chunk is the one retrieval surfaces, the LLM still sees the full procedure sequence and can cite the correct step. Metadata carries `runbook_id`, `procedure_name`, `step_number`, and a `device_role` inferred from the title (bgp → hub_router, ospf → dc_router, omp/tunnel/vedge/ztp → vedge, vmanage/cert → vmanage).
 - **Design docs and tickets** — parsed as prose and chunked on heading/paragraph boundaries.
 
-Every chunk is prefixed with `[DOC_TYPE: <type>] [SOURCE: <title>]` before embedding, so the retriever and reranker always know which document family and source a chunk came from.
+Every chunk is prefixed with `[DOC_TYPE: <type>] [SOURCE: <title>]` before embedding, so the retriever and reranker always know which document family and source a chunk came from. Config chunks also carry `[SITE: <site>] [BLOCK: <header>]` and a plain-English line such as `Device LON-DC01-RTR01 (site LON-DC01): BGP routing configuration`, so a question that names a device and a protocol matches the right block.
 
 ### Component table
 
@@ -81,7 +81,7 @@ Every chunk is prefixed with `[DOC_TYPE: <type>] [SOURCE: <title>]` before embed
 | Hybrid fusion | Reciprocal Rank Fusion (RRF, k=60) | Merges dense + sparse top-50 lists |
 | Reranking | cross-encoder `ms-marco-MiniLM-L-6-v2` | Re-scores top-20 candidates; ~50 ms on CPU |
 | Refusal | Confidence threshold (0.25) + OOD regex guard | Refuses below-threshold and out-of-scope questions |
-| LLM | Google Gemini via `google-generativeai` | Fallback chain handles 429/404/400; degrades to extractive |
+| LLM | Anthropic Claude (Sonnet 5.5 default) via `anthropic`; Google Gemini optional | Server-side fallback on Claude; Gemini fallback chain handles 429/404/400; degrades to extractive |
 | Agent | Plain Python `while` loop (`loop.py`) | No LangGraph/LangChain; max-steps guard; duplicate-call dedupe |
 | API | FastAPI + Pydantic v2 | `POST /ask`, `POST /agent`, `GET /health` |
 | UI | Streamlit | Agent-trace expandable view; degraded-mode banner |
@@ -128,7 +128,7 @@ The agent answers "Which routers have BGP peers that are down?" by first listing
 
 ## 4. Quickstart
 
-**Requirements:** Python 3.9+ (3.11 or 3.12 recommended — see Limitations), and either Claude API access (Python 3.10+) or a free Gemini API key.
+**Requirements:** Python 3.10+ (tested on 3.13), and either Claude API access or a free Gemini API key. Retrieval, `make test` and `make eval` need no key.
 
 ```bash
 # 1. Clone and create a virtual environment
@@ -185,27 +185,27 @@ Never put a real API key in the source tree. The `.gitignore` excludes `.env`.
 | Metric | Value |
 |---|---|
 | Questions evaluated | 30 (25 answerable + 5 unanswerable) |
-| Hit@1 | 76.0% |
-| Hit@3 | 80.0% |
-| Hit@5 | 84.0% |
-| MRR | 0.7813 |
+| Hit@1 | 84.0% |
+| Hit@3 | 100.0% |
+| Hit@5 | 100.0% |
+| MRR | 0.9133 |
 | Refusal accuracy | 100.0% |
 
-These numbers were measured after iterative tuning — chunk prefixing, doc-type reranker bonuses, query expansion, synonym normalisation, and confidence threshold calibration — all against this same golden set. They should be treated as upper-bound estimates on unseen questions.
+These numbers were measured after iterative tuning — chunk prefixing, doc-type reranker bonuses, query expansion, synonym normalisation, and confidence threshold calibration — all against this same golden set. They should be treated as upper-bound estimates on unseen questions. A separate 40-case held-out set (not used for tuning) is the fairer check.
 
 **Honest limitations:**
 
 - **Small golden set, tuned on it.** 30 questions is not enough to claim generalisation. The golden set was written by the same person who built the system and was used directly for tuning. An independent evaluation with a larger, held-out set would give more reliable numbers.
 - **Synthetic data only.** All documents, configs, and tickets represent a fictional company. Behaviour on real enterprise documentation may differ significantly.
-- **Answer-key corrections (Q19, Q21, Q22).** Three of the four misses reported earlier were wrong answer keys, not retrieval failures: Q19 named three unrelated tickets (no ticket records a vManage certificate renewal; the runbook RB-006 is the right document), Q21 asked about a September failover test that never happened (the only one is CRQ-2024-1002 in October), and Q22 asked about a January 2025 site that doesn't exist (the only new site is LON-BR13, CRQ-2024-0823, in August 2024). The keys and questions are fixed in `golden_set.py`; the metrics above predate the fix and need re-running with `python -m netdocs eval`.
-- **One known retrieval miss.** Q24 asks for BGP config from LON-DC01-RTR01 but the reranker favours policy design docs over the config file.
-- **Python 3.9 EOL.** The project targets Python 3.9+ but Python 3.9 reached end-of-life in October 2025. Running on 3.9 produces deprecation warnings from some transitive dependencies. Python 3.11 or 3.12 is recommended.
+- **Answer-key corrections (Q19, Q21, Q22).** Three of the four misses reported earlier were wrong answer keys, not retrieval failures: Q19 named three unrelated tickets (no ticket records a vManage certificate renewal; the runbook RB-006 is the right document), Q21 asked about a September failover test that never happened (the only one is CRQ-2024-1002 in October), and Q22 asked about a January 2025 site that doesn't exist (the only new site is LON-BR13, CRQ-2024-0823, in August 2024). The keys and questions are fixed in `golden_set.py`, and the metrics above were measured after the fix.
+- **Q24 retrieval miss (fixed).** Q24 asks for BGP config from LON-DC01-RTR01, and the reranker used to favour policy design docs over the config file. Config chunks now carry the device, site and block name in plain words, BM25 drops common stopwords, and `ingest` rebuilds the BM25 cache so it never serves stale chunks. All 25 answerable questions now hit within the top 3.
+- **Python 3.10 or newer.** Python 3.9 reached end-of-life in October 2025, and the `anthropic` SDK needs 3.10+. The project is tested on 3.13.
 - **Free-tier LLM quotas.** The Gemini free tier imposes daily request limits. The fallback chain handles this gracefully but once all models are exhausted, the system degrades to extractive mode (no LLM generation, returns retrieved passages directly).
 - **Mock inventory gaps.** The `check_neighbor_state` tool reads from a mock inventory JSON. Devices such as `AWS-USE1-COR` have no entry in the inventory; the agent reports that it cannot verify their neighbor state rather than hallucinating.
 
 ### Test suite
 
-224 tests (`pytest -q`: 221 pass, 3 skipped), covering retrieval correctness, gemini fallback chain logic, the Claude provider and native tool-use loop (with a fake Anthropic client, so no API key or network is needed), refusal behaviour, agent tool dispatch, and API endpoint smoke tests.
+231 tests (`pytest -q`, all pass with the Claude and Gemini extras installed), covering retrieval correctness, gemini fallback chain logic, the Claude provider and native tool-use loop (with a fake Anthropic client, so no API key or network is needed), refusal behaviour, agent tool dispatch, and API endpoint smoke tests.
 
 ---
 
@@ -221,7 +221,7 @@ These numbers were measured after iterative tuning — chunk prefixing, doc-type
 
 **No framework for the agent.** The architecture doc specified LangGraph. In practice, a plain `while` loop with a structured JSON decision prompt turned out to be simpler to debug, easier to test, and sufficient for the tool set in scope. The lesson: evaluate framework complexity against actual requirements before committing.
 
-**Retrieval improvements that worked.** Prefixing chunk text with `[DOC_TYPE: <type>] [SOURCE: <title>]` before embedding meaningfully improved recall for doc-type-specific queries. Query expansion for procedure phrases (appending "runbook procedure steps diagnosis recovery" when the query contains "how do I", "fix", "flaps") improved runbook retrieval. Synonym normalisation for network jargon ("neighbour"/"neighbor", "flapping"/"went down") improved BM25 recall.
+**Retrieval improvements that worked.** Prefixing chunk text with `[DOC_TYPE: <type>] [SOURCE: <title>]` before embedding meaningfully improved recall for doc-type-specific queries. Query expansion for procedure phrases (appending "runbook procedure steps diagnosis recovery" when the query contains "how do I", "fix", "flaps") improved runbook retrieval. Synonym normalisation for network jargon ("neighbour"/"neighbor", "flapping"/"went down") improved BM25 recall. The Q24 fix showed that raw config lines lack the words people ask with: adding the device, site and a plain label ("BGP routing configuration") to each config chunk, and dropping stopwords so "what" and "the" stop matching prose, moved Q24 from no hit to rank 1 in BM25.
 
 ---
 
