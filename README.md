@@ -128,7 +128,7 @@ The agent answers "Which routers have BGP peers that are down?" by first listing
 
 ## 4. Quickstart
 
-**Requirements:** Python 3.9+ (3.11 or 3.12 recommended — see Limitations), a free Gemini API key.
+**Requirements:** Python 3.9+ (3.11 or 3.12 recommended — see Limitations), and either Claude API access (Python 3.10+) or a free Gemini API key.
 
 ```bash
 # 1. Clone and create a virtual environment
@@ -136,14 +136,14 @@ git clone <repo-url>
 cd netdocs-assistant
 python -m venv .venv && source .venv/bin/activate
 
-# 2. Install dependencies
-pip install -e ".[dev]"
+# 2. Install dependencies (add ",gemini" to keep the Gemini provider available)
+pip install -e ".[claude,dev]"
 
-# 3. Configure secrets — copy the example and add your key
+# 3. Configure credentials — copy the example
 cp .env.example .env
-# Edit .env and set:  GEMINI_API_KEY=<your-key>
-# Leave NETDOCS_LLM_PROVIDER=openai; the system auto-falls back to Gemini
-# when openai is not keyed.
+# Claude:  ant auth login   # or set ANTHROPIC_API_KEY=<your-key> in .env
+#          NETDOCS_LLM_PROVIDER=claude (the default in .env.example)
+# Gemini:  set GEMINI_API_KEY=<your-key> and NETDOCS_LLM_PROVIDER=gemini
 
 # 4. Ingest the synthetic corpus
 make ingest
@@ -161,10 +161,16 @@ make ui
 
 | Variable | Default | Description |
 |---|---|---|
-| `GEMINI_API_KEY` | — | Required for LLM answer generation (free tier) |
+| `NETDOCS_LLM_PROVIDER` | `openai` | `claude`, `gemini`, `openai`, `ollama`, `extractive` or `fake`; `openai` auto-falls back to `claude`, then `gemini`, then `extractive` |
+| `ANTHROPIC_API_KEY` | — | Claude key (not needed after `ant auth login`) |
+| `ANTHROPIC_MODEL` | `claude-sonnet-5-5` | Claude model |
+| `ANTHROPIC_EFFORT` | `medium` | How hard Claude thinks: `low` to `max` |
+| `ANTHROPIC_PROMPT_CACHE` | `true` | Cache the system prompt and tool list between requests |
+| `ANTHROPIC_FALLBACKS` | `true` | If Sonnet or Opus declines a request, the API retries it on a fallback model |
+| `NETDOCS_AGENT_NATIVE_TOOLS` | `true` | Agent uses Claude's native tool calling; `false` keeps the JSON prompt loop |
+| `GEMINI_API_KEY` | — | Gemini key (free tier) |
 | `GEMINI_MODEL` | `gemini-3.6-flash` | Primary Gemini model |
 | `GEMINI_MODEL_FALLBACKS` | `gemini-3.6-flash,gemini-3-flash` | Comma-separated fallback chain |
-| `NETDOCS_LLM_PROVIDER` | `openai` | Auto-falls back to `gemini` or `extractive` |
 | `NETDOCS_RETRIEVAL_CONFIDENCE_THRESHOLD` | `0.10` | Min reranker score to answer (eval tuned to `0.25`) |
 | `NETDOCS_API_URL` | `http://localhost:8000` | UI → API base URL |
 
@@ -198,7 +204,7 @@ These numbers were measured after iterative tuning — chunk prefixing, doc-type
 
 ### Test suite
 
-180 tests pass (`pytest -q`), covering retrieval correctness, gemini fallback chain logic, refusal behaviour, agent tool dispatch, and API endpoint smoke tests.
+224 tests (`pytest -q`: 221 pass, 3 skipped), covering retrieval correctness, gemini fallback chain logic, the Claude provider and native tool-use loop (with a fake Anthropic client, so no API key or network is needed), refusal behaviour, agent tool dispatch, and API endpoint smoke tests.
 
 ---
 

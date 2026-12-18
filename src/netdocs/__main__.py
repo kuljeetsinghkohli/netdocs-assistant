@@ -47,6 +47,7 @@ def _configure_logging(level: str) -> None:
     for noisy in (
         "httpx",
         "httpcore",
+        "anthropic",
         "sentence_transformers",
         "chromadb",
         "urllib3",
@@ -343,6 +344,8 @@ def _get_active_model_name() -> str:
     from netdocs.llm.client import _resolve_provider
 
     provider = _resolve_provider()
+    if provider == "claude":
+        return settings.anthropic_model
     if provider == "gemini":
         return settings.gemini_model or settings.llm_model
     if provider in ("openai", "ollama"):

@@ -19,7 +19,7 @@ class Settings(BaseSettings):
         env_file_encoding="utf-8",
         env_prefix="NETDOCS_",
         extra="ignore",
-        # Allow OPENAI_API_KEY alias (no NETDOCS_ prefix)
+        # Allow OPENAI_API_KEY / GEMINI_API_KEY / ANTHROPIC_* aliases (no NETDOCS_ prefix)
         populate_by_name=True,
     )
 
@@ -63,9 +63,10 @@ class Settings(BaseSettings):
     llm_provider: str = Field(
         default="openai",
         description=(
-            "LLM provider: 'openai' | 'ollama' | 'gemini' | 'extractive' | 'fake'. "
+            "LLM provider: 'claude' | 'openai' | 'ollama' | 'gemini' | 'extractive' | 'fake'. "
             "When set to 'openai' but the package/key is missing, auto-falls back to "
-            "'gemini' (if GEMINI_API_KEY is set) or 'extractive'."
+            "'claude' (if ANTHROPIC_API_KEY is set), then 'gemini' (if "
+            "GEMINI_API_KEY is set), then 'extractive'."
         ),
     )
     llm_model: str = Field(
@@ -97,6 +98,81 @@ class Settings(BaseSettings):
             "always tried first and is NOT repeated here."
         ),
     )
+    # --- Claude (Anthropic) ----------------------------------------------
+    # Read as ANTHROPIC_API_KEY (no NETDOCS_ prefix) via alias.  The key stays
+    # in your local .env, which is gitignored.  If it is empty, the Anthropic
+    # SDK also picks up a browser sign-in made with `ant auth login`.
+    anthropic_api_key: str = Field(
+        default="",
+        alias="ANTHROPIC_API_KEY",
+        description="Anthropic API key (used when llm_provider='claude').",
+    )
+    anthropic_model: str = Field(
+        default="claude-sonnet-5-5",
+        alias="ANTHROPIC_MODEL",
+        description=(
+            "Claude model ID. claude-sonnet-5-5 for day-to-day development; "
+            "claude-opus-5-5 for the final demo; claude-haiku-5-5 for cheap "
+            "bulk work such as an LLM judge."
+        ),
+    )
+    anthropic_effort: str = Field(
+        default="medium",
+        alias="ANTHROPIC_EFFORT",
+        description=(
+            "Claude effort level: 'low' | 'medium' | 'high' | 'xhigh' | 'max'. "
+            "Medium is the recommended start for multi-step tool use; try 'low' "
+            "for plain RAG answers if cost matters more than depth."
+        ),
+    )
+    anthropic_max_tokens: int = Field(
+        default=16000,
+        alias="ANTHROPIC_MAX_TOKENS",
+        description=(
+            "Output token ceiling per Claude call. Claude thinks before it "
+            "answers and that thinking counts against this limit, so it is "
+            "kept well above NETDOCS_LLM_MAX_TOKENS. You pay only for tokens "
+            "actually generated, not for the ceiling."
+        ),
+    )
+    anthropic_prompt_cache: bool = Field(
+        default=True,
+        alias="ANTHROPIC_PROMPT_CACHE",
+        description=(
+            "Mark the system prompt (and, in the agent, the tool list and "
+            "conversation so far) as cacheable so repeated prefixes are "
+            "billed at the cache-read rate."
+        ),
+    )
+    anthropic_fallbacks: bool = Field(
+        default=True,
+        alias="ANTHROPIC_FALLBACKS",
+        description=(
+            "When Claude's safety filter declines a request, let the API "
+            "retry it on a fallback model inside the same call (server-side "
+            "fallbacks beta). Only applied to models that support it."
+        ),
+    )
+    anthropic_max_retries: int = Field(
+        default=2,
+        alias="ANTHROPIC_MAX_RETRIES",
+        description=(
+            "Retries the Anthropic SDK makes on rate-limit (429), overload "
+            "(529) and connection errors before NetDocs degrades to the "
+            "extractive answer."
+        ),
+    )
+
+    # --- Agent ------------------------------------------------------------
+    agent_native_tools: bool = Field(
+        default=True,
+        description=(
+            "Use Claude's native tool use in the agent loop when the provider "
+            "is 'claude'. Set NETDOCS_AGENT_NATIVE_TOOLS=false to force the "
+            "older JSON decision prompt, e.g. for a before/after comparison."
+        ),
+    )
+
     llm_temperature: float = Field(
         default=0.0,
         description="Sampling temperature (0 = deterministic).",

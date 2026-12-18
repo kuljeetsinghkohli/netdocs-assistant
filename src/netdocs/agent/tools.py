@@ -421,7 +421,10 @@ def find_related_tickets(args: dict[str, Any]) -> dict[str, Any]:
 class ToolSpec:
     """Metadata for a single registered tool."""
 
-    __slots__ = ("name", "description", "fn", "requires_approval", "timeout_seconds")
+    __slots__ = (
+        "name", "description", "fn", "requires_approval", "timeout_seconds",
+        "input_schema",
+    )
 
     def __init__(
         self,
@@ -431,12 +434,20 @@ class ToolSpec:
         *,
         requires_approval: bool = False,
         timeout_seconds: float = 30.0,
+        input_schema: dict | None = None,
     ) -> None:
         self.name = name
         self.description = description
         self.fn = fn
         self.requires_approval = requires_approval
         self.timeout_seconds = timeout_seconds
+        # JSON Schema for the tool's ``args`` dict.  Sent to Claude as the
+        # tool's ``input_schema`` when the agent uses native tool use.
+        self.input_schema = input_schema or {
+            "type": "object",
+            "properties": {},
+            "additionalProperties": False,
+        }
 
     def __repr__(self) -> str:
         return (
@@ -456,6 +467,11 @@ TOOL_REGISTRY: dict[str, ToolSpec] = {
             "device or filename is mentioned. No args required."
         ),
         fn=list_configs,
+        input_schema={
+            "type": "object",
+            "properties": {},
+            "additionalProperties": False,
+        },
         requires_approval=False,
         timeout_seconds=5.0,
     ),
@@ -466,6 +482,20 @@ TOOL_REGISTRY: dict[str, ToolSpec] = {
             "a device config file. Arg: filename (str)."
         ),
         fn=parse_config,
+        input_schema={
+            "type": "object",
+            "properties": {
+                "filename": {
+                    "type": "string",
+                    "description": (
+                        "Config file name or device hostname, e.g. "
+                        "'LON-DC01-RTR01' or 'LON-DC01-RTR01.cfg'."
+                    ),
+                },
+            },
+            "required": ["filename"],
+            "additionalProperties": False,
+        },
         requires_approval=False,
         timeout_seconds=5.0,
     ),
@@ -476,6 +506,21 @@ TOOL_REGISTRY: dict[str, ToolSpec] = {
             "Args: device (str), neighbor_ip (str, optional)."
         ),
         fn=check_neighbor_state,
+        input_schema={
+            "type": "object",
+            "properties": {
+                "device": {
+                    "type": "string",
+                    "description": "Device hostname, e.g. 'LON-DC01-RTR01'.",
+                },
+                "neighbor_ip": {
+                    "type": "string",
+                    "description": "Optional BGP neighbor IP to filter on, e.g. '172.16.0.1'.",
+                },
+            },
+            "required": ["device"],
+            "additionalProperties": False,
+        },
         requires_approval=False,
         timeout_seconds=5.0,
     ),
@@ -488,6 +533,30 @@ TOOL_REGISTRY: dict[str, ToolSpec] = {
             "runbook_context (str, optional), ticket_refs (list[str], optional)."
         ),
         fn=draft_change_plan,
+        input_schema={
+            "type": "object",
+            "properties": {
+                "intent": {
+                    "type": "string",
+                    "description": "What the change should achieve, in one sentence.",
+                },
+                "device": {
+                    "type": "string",
+                    "description": "Device hostname the change applies to.",
+                },
+                "runbook_context": {
+                    "type": "string",
+                    "description": "Optional runbook excerpt or ID to base the plan on.",
+                },
+                "ticket_refs": {
+                    "type": "array",
+                    "items": {"type": "string"},
+                    "description": "Optional related change ticket IDs, e.g. ['CRQ-2024-0801'].",
+                },
+            },
+            "required": ["intent", "device"],
+            "additionalProperties": False,
+        },
         requires_approval=True,
         timeout_seconds=10.0,
     ),
@@ -498,6 +567,17 @@ TOOL_REGISTRY: dict[str, ToolSpec] = {
             "Arg: query (str)."
         ),
         fn=find_related_tickets,
+        input_schema={
+            "type": "object",
+            "properties": {
+                "query": {
+                    "type": "string",
+                    "description": "Device name, ticket ID or keyword to search for.",
+                },
+            },
+            "required": ["query"],
+            "additionalProperties": False,
+        },
         requires_approval=False,
         timeout_seconds=5.0,
     ),

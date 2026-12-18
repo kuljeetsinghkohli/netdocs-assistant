@@ -18,6 +18,13 @@ Design decisions
 * **Tool timeout** — each tool call is wrapped in a ``concurrent.futures``
   executor with the per-tool ``timeout_seconds``.  On timeout a
   ``ToolTimeoutError`` is recorded and the loop continues.
+* **Native tool use (Claude)** — when the LLM client is
+  :class:`~netdocs.llm.client.ClaudeClient` (optionally wrapped in
+  :class:`~netdocs.llm.client.RetryingLLMClient`), the loop sends the tool
+  registry as structured ``tools`` and reads Claude's ``tool_use`` blocks
+  instead of parsing JSON from text.  The same max-step, duplicate-call,
+  timeout and approval guards apply.  Set ``NETDOCS_AGENT_NATIVE_TOOLS=false``
+  (or ``native_tools=False``) to force the JSON protocol below.
 * **LLM decision parsing** — the loop asks the LLM to emit JSON with either
   ``{"action":"tool_call","tool":"...","args":{}}`` or
   ``{"action":"final_answer","answer":"..."}``.  When the LLM is the
@@ -44,11 +51,18 @@ from concurrent.futures import ThreadPoolExecutor, TimeoutError as FuturesTimeou
 from dataclasses import dataclass, field
 from typing import Any, Callable, Union
 
-from netdocs.llm.client import DEGRADED_PREFIX, ExtractiveClient, AllModelsFailedError
+from netdocs.llm.client import (
+    DEGRADED_PREFIX,
+    AllModelsFailedError,
+    ExtractiveClient,
+    RetryingLLMClient,
+    claude_response_text,
+)
 
 from netdocs.agent.prompts import (
     DECISION_SYSTEM,
     DECISION_USER,
+    NATIVE_AGENT_SYSTEM,
     SYNTHESIS_SYSTEM,
     SYNTHESIS_USER,
     format_history,
@@ -71,6 +85,15 @@ def _is_llm_quota_or_rate_error(exc: Exception) -> bool:
     from netdocs.llm.client import _is_retryable_error, _is_daily_quota_error  # noqa: PLC0415
     return _is_retryable_error(exc) or _is_daily_quota_error(exc)
 
+
+# Tool results longer than this are cut before they go back to Claude, to keep
+# one oversized config dump from filling the context window.
+_MAX_TOOL_RESULT_CHARS = 20_000
+
+_NATIVE_REFUSAL_ANSWER = (
+    "I can't help with that request. Try rephrasing it as a question about "
+    "Contoso's network devices, BGP state or change tickets."
+)
 
 _DEGRADED_NOTE = (
     "⚠️ The LLM provider is rate-limited or quota-exhausted; "
@@ -189,6 +212,9 @@ class AgentLoop:
                          gated behind *approval_callback*. Default: True.
         approval_callback: Callable(tool_name, args) → bool.  Defaults to
                           interactive CLI prompt.
+        native_tools:    Use Claude's native tool use when the client supports
+                         it.  ``None`` (default) follows
+                         ``NETDOCS_AGENT_NATIVE_TOOLS`` (true by default).
     """
 
     def __init__(
@@ -198,12 +224,14 @@ class AgentLoop:
         max_steps: int = 8,
         require_approval: bool = True,
         approval_callback: Callable[[str, dict], bool] | None = None,
+        native_tools: bool | None = None,
     ) -> None:
         self._llm = llm_client
         self._tools = tool_registry if tool_registry is not None else TOOL_REGISTRY
         self._max_steps = max_steps
         self._require_approval = require_approval
         self._approval_cb = approval_callback or _cli_approval
+        self._native_tools = native_tools
 
     # ------------------------------------------------------------------
     # Public entry point
@@ -222,6 +250,10 @@ class AgentLoop:
           * ``max_steps`` tool calls (loop guard).
           * Approval denial for a required-approval tool.
         """
+        native = self._native_client()
+        if native is not None:
+            return self._run_native(question, native)
+
         steps: list[Step] = []
         seen_calls: set[tuple[str, str]] = set()  # (tool, args_json) dedup guard
         result = AgentResult()
@@ -327,55 +359,217 @@ class AgentLoop:
                     break
 
             # Execute tool with timeout
-            t0 = time.perf_counter()
-            try:
-                tool_result = _run_tool_with_timeout(spec, tool_args)
-                duration_ms = (time.perf_counter() - t0) * 1000
-                call_step = ToolCallStep(
-                    tool=tool_name,
-                    args=tool_args,
-                    result=tool_result,
-                    duration_ms=duration_ms,
-                    approved=not spec.requires_approval,
-                )
-                steps.append(call_step)
-                _log_tool_call(tool_name, tool_args, tool_result)
-
-            except ToolTimeoutError as exc:
-                err = ErrorStep(
-                    tool=tool_name,
-                    args=tool_args,
-                    error=str(exc),
-                    error_kind="timeout",
-                )
-                steps.append(err)
-                _log_tool_call(tool_name, tool_args, None, error=str(exc))
-
-            except (TypeError, ValueError, KeyError) as exc:
-                err = ErrorStep(
-                    tool=tool_name,
-                    args=tool_args,
-                    error=str(exc),
-                    error_kind="bad_args",
-                )
-                steps.append(err)
-                _log_tool_call(tool_name, tool_args, None, error=str(exc))
-
-            except Exception as exc:
-                err = ErrorStep(
-                    tool=tool_name,
-                    args=tool_args,
-                    error=str(exc),
-                    error_kind="execution",
-                )
-                steps.append(err)
-                _log_tool_call(tool_name, tool_args, None, error=str(exc))
+            steps.append(self._execute_tool(spec, tool_name, tool_args))
 
             # If the LLM is unavailable, stop after the single heuristic tool call
             # and let the synthesis step produce an extractive answer.
             if _llm_failed:
                 break
 
+        return self._finish(question, steps, result)
+
+    # ------------------------------------------------------------------
+    # Native tool use (Claude)
+    # ------------------------------------------------------------------
+
+    def _native_client(self) -> Any | None:
+        """Return the Claude client when native tool use applies, else None."""
+        enabled = self._native_tools
+        if enabled is None:
+            from netdocs.config import settings  # noqa: PLC0415
+            enabled = settings.agent_native_tools
+        if not enabled:
+            return None
+        client = self._llm
+        if isinstance(client, RetryingLLMClient):
+            client = client.inner
+        # Check the class, not the instance, so test doubles such as
+        # MagicMock never switch the loop into native mode by accident.
+        if getattr(type(client), "supports_native_tools", False) is True:
+            return client
+        return None
+
+    def _run_native(self, question: str, claude: Any) -> AgentResult:
+        """Agent loop driven by Claude's ``tool_use`` / ``tool_result`` blocks.
+
+        A manual loop (rather than the SDK's tool runner) so every call passes
+        through the approval gate, the duplicate-call guard, the per-tool
+        timeout and the step budget before it runs.
+        """
+        steps: list[Step] = []
+        seen_calls: set[tuple[str, str]] = set()
+        result = AgentResult()
+        tools_param = build_claude_tools(self._tools)
+        messages: list[dict[str, Any]] = [{"role": "user", "content": question}]
+        tool_calls = 0
+
+        while True:
+            try:
+                response = claude.create_message(
+                    system=NATIVE_AGENT_SYSTEM,
+                    messages=messages,
+                    tools=tools_param,
+                    cache_conversation=True,
+                )
+            except Exception as exc:
+                if not _is_llm_quota_or_rate_error(exc):
+                    raise
+                logger.error(
+                    "AgentLoop: Claude unavailable (%s). "
+                    "Falling back to heuristic routing + extractive answer.",
+                    exc,
+                )
+                result.degraded = True
+                if tool_calls == 0:
+                    self._heuristic_tool_step(question, steps, seen_calls, result)
+                break
+
+            stop_reason = getattr(response, "stop_reason", None)
+            content = list(getattr(response, "content", None) or [])
+            # Append the assistant turn unchanged (thinking blocks included):
+            # Claude validates its own earlier reasoning on the next request.
+            messages.append({"role": "assistant", "content": content})
+
+            if stop_reason == "refusal":
+                logger.warning(
+                    "AgentLoop: Claude declined the request (details=%s).",
+                    getattr(response, "stop_details", None),
+                )
+                steps.append(FinalAnswerStep(answer=_NATIVE_REFUSAL_ANSWER))
+                result.final_answer = _NATIVE_REFUSAL_ANSWER
+                break
+
+            tool_uses = [b for b in content if getattr(b, "type", None) == "tool_use"]
+            if stop_reason != "tool_use" or not tool_uses:
+                if stop_reason == "max_tokens":
+                    logger.warning(
+                        "AgentLoop: Claude hit max_tokens; answer may be cut short."
+                    )
+                text = claude_response_text(response)
+                if text:
+                    steps.append(FinalAnswerStep(answer=text))
+                    result.final_answer = text
+                    logger.info(
+                        "AgentLoop: final_answer reached after %d tool calls.", tool_calls
+                    )
+                break
+
+            tool_results: list[dict[str, Any]] = []
+            stop_loop = False
+            for block in tool_uses:
+                tool_name = getattr(block, "name", "")
+                raw_input = getattr(block, "input", None)
+                tool_args = dict(raw_input) if isinstance(raw_input, dict) else {}
+
+                if tool_calls >= self._max_steps:
+                    logger.warning(
+                        "AgentLoop: max_steps=%d reached for question=%r",
+                        self._max_steps, question[:80],
+                    )
+                    result.aborted = True
+                    result.abort_reason = f"max_steps ({self._max_steps}) exceeded"
+                    stop_loop = True
+                    break
+
+                call_key = (tool_name, json.dumps(tool_args, sort_keys=True, default=str))
+                if call_key in seen_calls:
+                    logger.warning(
+                        "AgentLoop: duplicate tool call detected (%s), stopping.", tool_name
+                    )
+                    result.aborted = True
+                    result.abort_reason = f"duplicate tool call: {tool_name}"
+                    stop_loop = True
+                    break
+                seen_calls.add(call_key)
+                tool_calls += 1
+
+                spec = self._tools.get(tool_name)
+                if spec is None:
+                    err = ErrorStep(
+                        tool=tool_name,
+                        args=tool_args,
+                        error=f"Tool {tool_name!r} is not registered",
+                        error_kind="not_found",
+                    )
+                    steps.append(err)
+                    logger.error("AgentLoop: unknown tool %r", tool_name)
+                    _log_tool_call(tool_name, tool_args, None, error=err.error)
+                    tool_results.append(_claude_tool_result(block, err))
+                    continue
+
+                if self._require_approval and spec.requires_approval:
+                    if not self._approval_cb(tool_name, tool_args):
+                        result.aborted = True
+                        result.abort_reason = f"human approval denied for {tool_name!r}"
+                        logger.info("AgentLoop: approval denied for %r", tool_name)
+                        stop_loop = True
+                        break
+
+                step = self._execute_tool(spec, tool_name, tool_args)
+                steps.append(step)
+                tool_results.append(_claude_tool_result(block, step))
+
+            if stop_loop:
+                break
+            # Every tool_result for this turn goes back in one user message.
+            messages.append({"role": "user", "content": tool_results})
+
+        return self._finish(question, steps, result)
+
+    def _heuristic_tool_step(
+        self,
+        question: str,
+        steps: list[Step],
+        seen_calls: set[tuple[str, str]],
+        result: AgentResult,
+    ) -> None:
+        """Run at most one keyword-routed tool call when the LLM is unavailable."""
+        action = json.loads(_heuristic_fallback_action(question, steps, self._tools))
+        if action.get("action") != "tool_call":
+            return
+        tool_name = action.get("tool", "")
+        tool_args = action.get("args", {}) or {}
+        spec = self._tools.get(tool_name)
+        if spec is None:
+            return
+        seen_calls.add((tool_name, json.dumps(tool_args, sort_keys=True, default=str)))
+        if self._require_approval and spec.requires_approval:
+            if not self._approval_cb(tool_name, tool_args):
+                result.aborted = True
+                result.abort_reason = f"human approval denied for {tool_name!r}"
+                return
+        steps.append(self._execute_tool(spec, tool_name, tool_args))
+
+    # ------------------------------------------------------------------
+    # Shared helpers
+    # ------------------------------------------------------------------
+
+    def _execute_tool(self, spec: ToolSpec, tool_name: str, tool_args: dict) -> Step:
+        """Run one tool with its timeout and turn the outcome into a step."""
+        t0 = time.perf_counter()
+        try:
+            tool_result = _run_tool_with_timeout(spec, tool_args)
+        except ToolTimeoutError as exc:
+            _log_tool_call(tool_name, tool_args, None, error=str(exc))
+            return ErrorStep(tool=tool_name, args=tool_args, error=str(exc), error_kind="timeout")
+        except (TypeError, ValueError, KeyError) as exc:
+            _log_tool_call(tool_name, tool_args, None, error=str(exc))
+            return ErrorStep(tool=tool_name, args=tool_args, error=str(exc), error_kind="bad_args")
+        except Exception as exc:
+            _log_tool_call(tool_name, tool_args, None, error=str(exc))
+            return ErrorStep(tool=tool_name, args=tool_args, error=str(exc), error_kind="execution")
+        duration_ms = (time.perf_counter() - t0) * 1000
+        _log_tool_call(tool_name, tool_args, tool_result)
+        return ToolCallStep(
+            tool=tool_name,
+            args=tool_args,
+            result=tool_result,
+            duration_ms=duration_ms,
+            approved=not spec.requires_approval,
+        )
+
+    def _finish(self, question: str, steps: list[Step], result: AgentResult) -> AgentResult:
+        """Synthesise a final answer if needed and attach the step trace."""
         # If we broke out of the loop without a final_answer, synthesise one
         if not result.final_answer and not result.aborted:
             result.final_answer = self._synthesise(question, steps)
@@ -474,6 +668,46 @@ def run_agent(
 # ---------------------------------------------------------------------------
 # Helpers
 # ---------------------------------------------------------------------------
+
+def build_claude_tools(registry: dict[str, ToolSpec]) -> list[dict[str, Any]]:
+    """Turn the tool registry into Claude ``tools`` definitions.
+
+    Sorted by name so the list is byte-identical on every request, which keeps
+    it inside the cached prompt prefix.
+    """
+    tools: list[dict[str, Any]] = []
+    for name in sorted(registry):
+        spec = registry[name]
+        schema = getattr(spec, "input_schema", None) or {
+            "type": "object",
+            "properties": {},
+            "additionalProperties": False,
+        }
+        tools.append({
+            "name": spec.name,
+            "description": spec.description,
+            "input_schema": schema,
+        })
+    return tools
+
+
+def _claude_tool_result(tool_use_block: Any, step: Step) -> dict[str, Any]:
+    """Build the ``tool_result`` block answering one ``tool_use`` block."""
+    block: dict[str, Any] = {
+        "type": "tool_result",
+        "tool_use_id": getattr(tool_use_block, "id", ""),
+    }
+    if isinstance(step, ErrorStep):
+        block["content"] = f"Error ({step.error_kind}): {step.error}"
+        block["is_error"] = True
+        return block
+    payload = step.result if isinstance(step, ToolCallStep) else ""
+    text = payload if isinstance(payload, str) else json.dumps(payload, default=str)
+    if len(text) > _MAX_TOOL_RESULT_CHARS:
+        text = text[:_MAX_TOOL_RESULT_CHARS] + "\n…[truncated]"
+    block["content"] = text
+    return block
+
 
 def _heuristic_fallback_action(
     question: str,
