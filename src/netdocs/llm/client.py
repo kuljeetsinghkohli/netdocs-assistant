@@ -5,6 +5,10 @@ Provider-agnostic LLM client.
 
 Supported providers (configured via ``NETDOCS_LLM_PROVIDER`` in ``.env``):
 
+    claude      — Anthropic Claude via the official ``anthropic`` SDK.
+                  Requires ``ANTHROPIC_API_KEY`` (or an ``ant auth login``
+                  profile).  Install with ``pip install 'netdocs[claude]'``.
+                  ``anthropic`` is accepted as an alias.
     openai      — OpenAI Chat Completions API.
                   Requires ``OPENAI_API_KEY``.
     ollama      — Any OpenAI-compatible local server (Ollama, LM Studio, …).
@@ -20,13 +24,15 @@ All providers expose the same ``BaseLLMClient.complete()`` interface.
 
 Provider selection order (when ``NETDOCS_LLM_PROVIDER`` is not explicitly set
 or is left as the legacy default "openai"):
-  1. If ``GEMINI_API_KEY`` is set  → gemini
-  2. Otherwise                     → extractive
+  1. If ``ANTHROPIC_API_KEY`` is set → claude
+  2. If ``GEMINI_API_KEY`` is set    → gemini
+  3. Otherwise                       → extractive
 
 Retry behaviour
 ---------------
 The :class:`RetryingLLMClient` wrapper adds automatic retry with exponential
-backoff for transient HTTP errors (429 Rate-Limit, 503 Service-Unavailable).
+backoff for transient HTTP errors (429 Rate-Limit, 503 Service-Unavailable,
+529 Overloaded).
 It wraps any ``BaseLLMClient`` and, after **3 failed attempts**, falls back to
 :class:`ExtractiveClient` and marks the response as "degraded" by prepending
 ``[DEGRADED] `` to the returned text.  No exception is raised to the caller.
@@ -538,6 +544,238 @@ class GeminiClient(BaseLLMClient):
 
 
 # ---------------------------------------------------------------------------
+# Claude (Anthropic) provider
+# ---------------------------------------------------------------------------
+
+# Beta flag for server-side refusal fallbacks.  With ``fallbacks="default"``
+# the API re-runs a request that Claude's safety filter declined on a
+# suitable fallback model inside the same call, picked by refusal category.
+_CLAUDE_FALLBACK_BETA = "server-side-fallback-2026-07-01"
+
+# Models that accept the server-side ``fallbacks`` parameter.  Claude Haiku has
+# no server-side fallback, so requests to it are sent without the parameter.
+_CLAUDE_FALLBACK_MODELS: frozenset[str] = frozenset({
+    "claude-sonnet-5-5",
+    "claude-opus-5-5",
+    "claude-opus-5",
+    "claude-fable-5-2",
+    "claude-fable-5-1",
+})
+
+# Same sentence the RAG system prompt asks the model to use when it cannot
+# answer.  Returned when Claude stops with ``stop_reason == "refusal"`` so that
+# generate_answer() records the turn as ``llm_declined`` instead of failing.
+_CLAUDE_DECLINED_ANSWER = (
+    "I cannot find sufficiently relevant information in the available "
+    "documentation to answer this question confidently."
+)
+
+_CLAUDE_EFFORT_LEVELS = frozenset({"low", "medium", "high", "xhigh", "max"})
+
+
+class ClaudeClient(BaseLLMClient):
+    """Anthropic Claude provider built on the official ``anthropic`` SDK.
+
+    Differences from the Gemini/OpenAI providers, all driven by the current
+    Claude models' API:
+
+    * **No temperature.** Claude Sonnet 5.5 and Opus 5.5 reject non-default
+      sampling parameters, so ``temperature`` is accepted for interface
+      compatibility and ignored.
+    * **Thinking is on.** The models think adaptively before answering and
+      thinking counts toward ``max_tokens``, so the ceiling is the larger of
+      the caller's value and ``ANTHROPIC_MAX_TOKENS`` (default 16000).  Depth
+      is controlled with ``ANTHROPIC_EFFORT`` instead.
+    * **Prompt caching.** The system prompt is sent as a cacheable block;
+      :meth:`create_message` (used by the agent) also caches the tool list
+      and the conversation so far.
+    * **Refusal fallbacks.** On models that support it, requests go through
+      the beta endpoint with ``fallbacks="default"``.
+    * **Retries.** The SDK retries 429 / 529 / connection errors itself
+      (``ANTHROPIC_MAX_RETRIES``, honouring ``retry-after``).  The factory
+      also wraps this client in :class:`RetryingLLMClient` so an outage
+      degrades to the extractive answer instead of a 500.
+
+    Args:
+        api_key:      Anthropic API key.  Defaults to ``ANTHROPIC_API_KEY``.
+                      When empty, the SDK falls back to its own credential
+                      chain (for example a profile from ``ant auth login``).
+        model:        Model ID.  Defaults to ``ANTHROPIC_MODEL``.
+        effort:       Effort level.  Defaults to ``ANTHROPIC_EFFORT``.
+        max_tokens:   Output token ceiling.  Defaults to ``ANTHROPIC_MAX_TOKENS``.
+        prompt_cache: Enable cache breakpoints.  Defaults to ``ANTHROPIC_PROMPT_CACHE``.
+        fallbacks:    Enable server-side refusal fallbacks.  Defaults to
+                      ``ANTHROPIC_FALLBACKS``.
+        client:       A pre-built ``anthropic.Anthropic``-compatible object.
+                      Tests pass a fake here so no network call is made.
+    """
+
+    supports_native_tools = True
+
+    def __init__(
+        self,
+        api_key: str | None = None,
+        model: str | None = None,
+        *,
+        effort: str | None = None,
+        max_tokens: int | None = None,
+        prompt_cache: bool | None = None,
+        fallbacks: bool | None = None,
+        client: Any | None = None,
+    ) -> None:
+        self.model = model or settings.anthropic_model
+        effort_value = (effort or settings.anthropic_effort or "").strip().lower()
+        if effort_value and effort_value not in _CLAUDE_EFFORT_LEVELS:
+            raise ValueError(
+                f"Unknown ANTHROPIC_EFFORT {effort_value!r}. "
+                f"Choose one of: {', '.join(sorted(_CLAUDE_EFFORT_LEVELS))}."
+            )
+        self.effort = effort_value
+        self.max_tokens = max_tokens or settings.anthropic_max_tokens
+        self.prompt_cache = (
+            settings.anthropic_prompt_cache if prompt_cache is None else prompt_cache
+        )
+        want_fallbacks = settings.anthropic_fallbacks if fallbacks is None else fallbacks
+        self.fallbacks = bool(want_fallbacks) and self.model in _CLAUDE_FALLBACK_MODELS
+
+        if client is not None:
+            self._client = client
+            return
+
+        try:
+            import anthropic
+        except ImportError as exc:
+            raise ImportError(
+                "anthropic package is not installed. "
+                "Run: pip install 'netdocs[claude]'"
+            ) from exc
+
+        key = api_key if api_key is not None else settings.anthropic_api_key
+        kwargs: dict[str, Any] = {"max_retries": settings.anthropic_max_retries}
+        if key:
+            kwargs["api_key"] = key
+        # With no key the zero-argument constructor resolves credentials itself
+        # (ANTHROPIC_API_KEY, then an `ant auth login` profile).
+        self._client = anthropic.Anthropic(**kwargs)
+
+    # ------------------------------------------------------------------
+    # Low-level request
+    # ------------------------------------------------------------------
+
+    def create_message(
+        self,
+        *,
+        system: str,
+        messages: list[dict[str, Any]],
+        tools: list[dict[str, Any]] | None = None,
+        max_tokens: int | None = None,
+        cache_conversation: bool = False,
+    ) -> Any:
+        """Send one Messages API request and return the SDK response.
+
+        Args:
+            system:             System prompt text.
+            messages:           Conversation in Messages API format.
+            tools:              Optional client tool definitions.
+            max_tokens:         Requested ceiling (raised to ``self.max_tokens``).
+            cache_conversation: Also place an automatic cache breakpoint at the
+                                end of the conversation.  The agent loop sets
+                                this so each step reads the previous steps
+                                from cache instead of paying for them again.
+        """
+        system_block: dict[str, Any] = {"type": "text", "text": system}
+        if self.prompt_cache:
+            # Render order is tools -> system -> messages, so this breakpoint
+            # also covers the tool list.
+            system_block["cache_control"] = {"type": "ephemeral"}
+
+        request: dict[str, Any] = {
+            "model": self.model,
+            "max_tokens": max(max_tokens or 0, self.max_tokens),
+            "system": [system_block],
+            "messages": messages,
+        }
+        if tools:
+            request["tools"] = tools
+        if self.effort:
+            request["output_config"] = {"effort": self.effort}
+        if self.prompt_cache and cache_conversation:
+            request["cache_control"] = {"type": "ephemeral"}
+
+        if self.fallbacks:
+            response = self._client.beta.messages.create(
+                betas=[_CLAUDE_FALLBACK_BETA],
+                fallbacks="default",
+                **request,
+            )
+        else:
+            response = self._client.messages.create(**request)
+
+        _log_claude_usage(response)
+        return response
+
+    # ------------------------------------------------------------------
+    # BaseLLMClient interface
+    # ------------------------------------------------------------------
+
+    def complete(
+        self,
+        system: str,
+        user: str,
+        *,
+        temperature: float | None = None,  # noqa: ARG002 — not supported by Claude 5.5
+        max_tokens: int | None = None,
+    ) -> str:
+        response = self.create_message(
+            system=system,
+            messages=[{"role": "user", "content": user}],
+            max_tokens=max_tokens,
+        )
+        stop_reason = getattr(response, "stop_reason", None)
+        if stop_reason == "refusal":
+            logger.warning(
+                "ClaudeClient: request declined by safety filter (model=%s, details=%s).",
+                getattr(response, "model", self.model),
+                getattr(response, "stop_details", None),
+            )
+            return _CLAUDE_DECLINED_ANSWER
+
+        text = claude_response_text(response)
+        if stop_reason == "max_tokens":
+            logger.warning(
+                "ClaudeClient: reply hit max_tokens=%d; answer may be cut short. "
+                "Raise ANTHROPIC_MAX_TOKENS or lower ANTHROPIC_EFFORT.",
+                max(max_tokens or 0, self.max_tokens),
+            )
+        return text
+
+
+def claude_response_text(response: Any) -> str:
+    """Join the ``text`` blocks of a Claude response (thinking blocks are skipped)."""
+    parts: list[str] = []
+    for block in getattr(response, "content", None) or []:
+        if getattr(block, "type", None) == "text":
+            parts.append(getattr(block, "text", "") or "")
+    return "\n".join(p for p in parts if p).strip()
+
+
+def _log_claude_usage(response: Any) -> None:
+    """Log token usage, including cache reads, at DEBUG level."""
+    usage = getattr(response, "usage", None)
+    if usage is None:
+        return
+    logger.debug(
+        "claude_usage model=%s stop=%s input=%s output=%s cache_read=%s cache_write=%s",
+        getattr(response, "model", "?"),
+        getattr(response, "stop_reason", "?"),
+        getattr(usage, "input_tokens", None),
+        getattr(usage, "output_tokens", None),
+        getattr(usage, "cache_read_input_tokens", None),
+        getattr(usage, "cache_creation_input_tokens", None),
+    )
+
+
+# ---------------------------------------------------------------------------
 # Extractive provider (no LLM, no API key)
 # ---------------------------------------------------------------------------
 
@@ -638,7 +876,8 @@ class FakeLLMClient(BaseLLMClient):
 # ---------------------------------------------------------------------------
 
 #: HTTP status codes that trigger a retry.
-_RETRYABLE_STATUS_CODES: frozenset[int] = frozenset({429, 503})
+# 529 is Anthropic's "overloaded" status.
+_RETRYABLE_STATUS_CODES: frozenset[int] = frozenset({429, 503, 529})
 #: Maximum number of attempts (first call + 2 retries = 3 total).
 _RETRY_MAX_ATTEMPTS: int = 3
 #: Base delay in seconds for the first retry; doubles each attempt.
@@ -672,15 +911,25 @@ def _is_daily_quota_error(exc: Exception) -> bool:
 
 
 def _is_retryable_error(exc: Exception) -> bool:
-    """Return True if *exc* looks like a 429 or 503 HTTP error."""
+    """Return True if *exc* looks like a 429, 503 or 529 (overloaded) HTTP error."""
     msg = str(exc).lower()
     # Handle openai, httpx, and generic HTTP client exceptions by inspecting
     # the status_code attribute or the message text.
     status = getattr(exc, "status_code", None) or getattr(exc, "status", None)
     if status in _RETRYABLE_STATUS_CODES:
         return True
+    # Anthropic SDK network failures carry no status code.
+    if type(exc).__name__ in {"APIConnectionError", "APITimeoutError"}:
+        return True
     # Fallback: keyword scan of the string representation
-    return "429" in msg or "503" in msg or "rate limit" in msg or "service unavailable" in msg
+    return (
+        "429" in msg
+        or "503" in msg
+        or "529" in msg
+        or "rate limit" in msg
+        or "service unavailable" in msg
+        or "overloaded" in msg
+    )
 
 
 class RetryingLLMClient(BaseLLMClient):
@@ -712,6 +961,11 @@ class RetryingLLMClient(BaseLLMClient):
         self._base_delay = base_delay
         self._sleep = _sleep
         self._fallback = ExtractiveClient()
+
+    @property
+    def inner(self) -> BaseLLMClient:
+        """The wrapped client (the agent loop uses it to reach Claude's tool use)."""
+        return self._inner
 
     def complete(
         self,
@@ -795,10 +1049,16 @@ def _resolve_provider() -> str:
 
     If the configured provider is "openai" (the legacy default) but openai
     is not actually available or no key is set, fall back automatically:
-      • GEMINI_API_KEY set  → "gemini"
-      • otherwise           → "extractive"
+      • ANTHROPIC_API_KEY set → "claude"
+      • GEMINI_API_KEY set    → "gemini"
+      • otherwise             → "extractive"
+
+    "anthropic" is accepted as an alias for "claude".
     """
     provider = settings.llm_provider.lower()
+
+    if provider == "anthropic":
+        return "claude"
 
     if provider == "openai":
         # Auto-downgrade when the openai package or key is missing
@@ -811,6 +1071,11 @@ def _resolve_provider() -> str:
         has_openai_key = bool(settings.openai_api_key)
 
         if not has_openai_pkg or not has_openai_key:
+            if settings.anthropic_api_key:
+                logger.info(
+                    "openai package/key unavailable; auto-switching to 'claude' provider."
+                )
+                return "claude"
             gemini_key = settings.gemini_api_key
             if gemini_key:
                 logger.info(
@@ -818,7 +1083,7 @@ def _resolve_provider() -> str:
                 )
                 return "gemini"
             logger.info(
-                "openai package/key unavailable and no GEMINI_API_KEY; "
+                "openai package/key unavailable and no ANTHROPIC_API_KEY or GEMINI_API_KEY; "
                 "auto-switching to 'extractive' provider."
             )
             return "extractive"
@@ -830,6 +1095,10 @@ def get_llm_client() -> BaseLLMClient:
     """Return the configured LLM client singleton.
 
     Provider is controlled by ``settings.llm_provider`` (or auto-resolved):
+        - ``"claude"``     → :class:`ClaudeClient` wrapped in
+                             :class:`RetryingLLMClient` (single attempt: the
+                             SDK already retries, the wrapper only degrades
+                             to the extractive answer when Claude is down).
         - ``"openai"``     → :class:`OpenAIClient` with official base URL.
         - ``"ollama"``     → :class:`OpenAIClient` with ``settings.llm_base_url``.
         - ``"gemini"``     → :class:`GeminiClient`.
@@ -846,7 +1115,9 @@ def get_llm_client() -> BaseLLMClient:
     if _llm_instance is None:
         provider = _resolve_provider()
         try:
-            if provider == "openai":
+            if provider == "claude":
+                _llm_instance = RetryingLLMClient(ClaudeClient(), max_attempts=1)
+            elif provider == "openai":
                 _llm_instance = OpenAIClient()
             elif provider == "ollama":
                 _llm_instance = OpenAIClient(base_url=settings.llm_base_url, api_key="ollama")
@@ -859,7 +1130,7 @@ def get_llm_client() -> BaseLLMClient:
             else:
                 raise ValueError(
                     f"Unknown LLM_PROVIDER: '{provider}'. "
-                    "Choose 'openai', 'ollama', 'gemini', 'extractive', or 'fake'."
+                    "Choose 'claude', 'openai', 'ollama', 'gemini', 'extractive', or 'fake'."
                 )
         except (ImportError, ValueError) as exc:
             # Surface a friendly one-liner instead of a traceback

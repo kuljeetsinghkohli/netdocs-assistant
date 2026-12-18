@@ -93,6 +93,66 @@ def _classify_block(header_line: str) -> tuple[str, str]:
     return first, " ".join(parts[1:]) if len(parts) > 1 else ""
 
 
+# Plain-English labels for common block types, so a question such as
+# "What BGP configuration is on ..." matches the chunk lexically and
+# semantically, not only through raw CLI keywords.
+_BLOCK_LABELS = {
+    "router_bgp": "BGP routing configuration",
+    "router_ospf": "OSPF routing configuration",
+    "router_isis": "IS-IS routing configuration",
+    "router_eigrp": "EIGRP routing configuration",
+    "interface": "interface configuration",
+    "route_map": "route-map (routing policy) configuration",
+    "ip_prefix-list": "prefix-list configuration",
+    "ip_access-list": "access-list configuration",
+    "ip_vrf": "VRF configuration",
+    "vrf": "VRF configuration",
+    "vpn": "VPN (SD-WAN) configuration",
+    "system": "system configuration",
+    "omp": "OMP (SD-WAN overlay routing) configuration",
+    "sdwan": "SD-WAN configuration",
+    "crypto": "crypto / IPsec configuration",
+    "__preamble__": "global configuration",
+}
+
+
+def _chunk_prefix(device_name: str, site_id: str, header: str, block_type: str) -> str:
+    """Build the context prefix for a config chunk.
+
+    Every other parser prefixes its chunks with ``[DOC_TYPE] [SOURCE]``.
+    Config chunks did not, so a block such as ``router bgp 65001`` carried
+    no device or site name and could not be retrieved by questions like
+    "What BGP configuration is on the LON-DC01 router?" (golden Q24).
+    """
+    block_header = "global" if header == "__preamble__" else header.strip()
+    label = _BLOCK_LABELS.get(block_type) or _BLOCK_LABELS.get(
+        block_type.split("_")[0], f"{block_type.replace('_', ' ')} configuration"
+    )
+    return (
+        f"[DOC_TYPE: config] [SOURCE: {device_name}] [SITE: {site_id}] "
+        f"[BLOCK: {block_header}]\n"
+        f"Device {device_name} (site {site_id}): {label}\n"
+    )
+
+
+def _pop_trailing_comment_header(body: list[str]) -> list[str]:
+    """Remove and return the comment header at the end of ``body``.
+
+    Looks at the trailing run of comment/blank lines and returns it from the
+    first comment that has text (skipping bare ``!`` separators before it).
+    Returns an empty list when the trailing run has no comment text.
+    """
+    start = len(body)
+    while start > 0 and _SKIP_LINE.match(body[start - 1]):
+        start -= 1
+    for i in range(start, len(body)):
+        if body[i].strip().strip("!").strip():
+            lead = body[i:]
+            del body[i:]
+            return lead
+    return []
+
+
 def _split_into_blocks(lines: list[str]) -> list[tuple[str, list[str]]]:
     """Split config lines into ``(header, body_lines)`` blocks.
 
@@ -111,10 +171,14 @@ def _split_into_blocks(lines: list[str]) -> list[tuple[str, list[str]]]:
         # Check for a new top-level block (no leading whitespace for IOS-XE,
         # or one-space indent for vEdge)
         if _BLOCK_STARTERS.match(stripped) and not stripped.startswith("  "):
+            # Comment lines just above a block header (e.g. "! --- BGP for
+            # AWS TGW ---") describe the block that follows, so move them
+            # from the end of the previous block to the start of this one.
+            lead = _pop_trailing_comment_header(current_body)
             if current_body or current_header != "__preamble__":
                 blocks.append((current_header, current_body))
             current_header = stripped
-            current_body = [stripped]
+            current_body = lead + [stripped]
         else:
             current_body.append(stripped)
 
@@ -158,9 +222,10 @@ def parse_config(file_path: Path) -> list[Chunk]:
             continue
 
         block_type, block_name = _classify_block(header)
+        site_id = _infer_site_id(device_name)
 
         chunk = Chunk(
-            text=block_text,
+            text=_chunk_prefix(device_name, site_id, header, block_type) + block_text,
             doc_id=f"{stem}__{idx:03d}",
             source_file=str(file_path),
             doc_type="config",
@@ -170,7 +235,7 @@ def parse_config(file_path: Path) -> list[Chunk]:
                 "block_type": block_type,
                 "block_name": block_name,
                 "block_index": idx,
-                "site_id": _infer_site_id(device_name),
+                "site_id": site_id,
             },
         )
         chunks.append(chunk)

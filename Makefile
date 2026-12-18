@@ -6,7 +6,7 @@ ingest:
 
 # ---- Evaluation (retrieval metrics only — no LLM calls) ---------------
 eval:
-	python -m netdocs.eval.retrieval_bench
+	python -m netdocs eval
 
 # ---- API server -------------------------------------------------------
 #  `api` is the canonical target; `serve` is kept as an alias.
