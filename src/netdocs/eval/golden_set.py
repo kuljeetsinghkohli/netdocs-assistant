@@ -2,9 +2,9 @@
 Golden evaluation set — 30 questions with expected source documents.
 
 Mix:
-  - 8  runbook questions
+  - 9  runbook questions (Q19 sits with the tickets but is answered by a runbook)
   - 8  design-doc questions
-  - 7  ticket / change questions
+  - 6  ticket / change questions
   - 2  config questions
   - 5  unanswerable questions (no docs in corpus cover them)
 
@@ -154,8 +154,14 @@ GOLDEN_SET: list[GoldenQuestion] = [
     GoldenQuestion(
         qid="Q19",
         question="Was there a certificate renewal change performed on vManage?",
-        expected_sources=["CRQ-2024-1101", "CRQ-2024-1110", "CRQ-2024-1120"],
-        doc_types=["ticket"],
+        expected_sources=["RB-006_vmanage_cert_renewal"],
+        doc_types=["runbook"],
+        notes=(
+            "No change ticket records a vManage certificate renewal. The earlier "
+            "key (CRQ-2024-1101 vManage upgrade, CRQ-2024-1110 OSPF NSSA, "
+            "CRQ-2024-1120 ZIA O365 bypass) named three unrelated tickets. The "
+            "relevant document is the certificate renewal runbook."
+        ),
     ),
     GoldenQuestion(
         qid="Q20",
@@ -165,15 +171,26 @@ GOLDEN_SET: list[GoldenQuestion] = [
     ),
     GoldenQuestion(
         qid="Q21",
-        question="What was the outcome of the failover test in September 2024?",
-        expected_sources=["CRQ-2024-0905", "CRQ-2024-0918"],
+        question="What was the outcome of the failover test in October 2024?",
+        expected_sources=["CRQ-2024-1002"],
         doc_types=["ticket"],
+        notes=(
+            "The only failover test ticket is CRQ-2024-1002 (AWS Direct Connect, "
+            "2024-10-02). The question used to say September and expected "
+            "CRQ-2024-0905 (OSPF key rotation) and CRQ-2024-0918 (ZIA policy)."
+        ),
     ),
     GoldenQuestion(
         qid="Q22",
-        question="What new site was deployed in January 2025?",
-        expected_sources=["CRQ-2025-0108", "CRQ-2025-0115", "CRQ-2025-0122"],
+        question="What new branch site was deployed in August 2024?",
+        expected_sources=["CRQ-2024-0823"],
         doc_types=["ticket"],
+        notes=(
+            "The only new-site ticket is CRQ-2024-0823 (LON-BR13 via ZTP, "
+            "2024-08-23). The question used to say January 2025 and expected "
+            "three unrelated January tickets (OT VPN segment, vSmart upgrade, "
+            "BGP ADD-PATH)."
+        ),
     ),
     GoldenQuestion(
         qid="Q23",
