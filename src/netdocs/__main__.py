@@ -279,6 +279,14 @@ def cmd_ingest(args: argparse.Namespace) -> int:
         f"in [yellow]{t_upsert:.1f}s[/]\n"
     )
 
+    # Rebuild the BM25 cache so keyword search sees the new chunk text.
+    # Without this, a stale chroma_db/bm25_index.pkl from an earlier ingest
+    # keeps being loaded by eval and the API.
+    from netdocs.retriever.bm25_index import BM25Index
+
+    BM25Index.load_or_build(store, force_rebuild=True)
+    console.print("  → BM25 keyword index rebuilt\n")
+
     # --- 4. Statistics ---
     _print_statistics(chunks)
     total_time = time.perf_counter() - t0

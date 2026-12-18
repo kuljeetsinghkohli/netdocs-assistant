@@ -37,9 +37,18 @@ _BM25_PICKLE = "bm25_index.pkl"
 _BM25_IDS = "bm25_ids.json"
 
 
+# Common English function words. Left in, they dominate BM25 on short
+# chunks: "is" and "on" outscored "bgp" and "dc01" for golden Q24.
+_STOPWORDS = frozenset(
+    "a an and are as at be by can do does for from how in into is it its "
+    "of on or that the their there this to was what when where which who "
+    "why with".split()
+)
+
+
 def _tokenise(text: str) -> list[str]:
-    """Lowercase word-tokeniser; keeps alphanumeric tokens only."""
-    return _TOKENISE_RE.findall(text.lower())
+    """Lowercase word-tokeniser; keeps alphanumeric tokens, drops stopwords."""
+    return [t for t in _TOKENISE_RE.findall(text.lower()) if t not in _STOPWORDS]
 
 
 class BM25Index:
