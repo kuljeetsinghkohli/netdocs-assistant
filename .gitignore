@@ -11,3 +11,9 @@ chroma_db/
 
 # macOS
 .DS_Store
+
+# Vale: packages downloaded by `vale sync` (the NetDocs vocabulary is committed)
+styles/*
+!styles/config/
+# docs-from-change: drafts waiting for approval
+docs/changes/.pending-*
