@@ -205,7 +205,7 @@ These numbers were measured after iterative tuning — chunk prefixing, doc-type
 
 ### Test suite
 
-231 tests (`pytest -q`, all pass with the Claude and Gemini extras installed), covering retrieval correctness, gemini fallback chain logic, the Claude provider and native tool-use loop (with a fake Anthropic client, so no API key or network is needed), refusal behaviour, agent tool dispatch, and API endpoint smoke tests.
+247 tests (`pytest -q`, all pass with the Claude and Gemini extras installed), covering the change-to-docs agent (with a fake `claude -p`, so no Claude usage), retrieval correctness, gemini fallback chain logic, the Claude provider and native tool-use loop (with a fake Anthropic client, so no API key or network is needed), refusal behaviour, agent tool dispatch, and API endpoint smoke tests.
 
 ---
 
@@ -265,7 +265,38 @@ IBM Bob's Agent mode was the primary development environment throughout this pro
 
 ---
 
-## 9. Roadmap
+## 9. Change-to-docs agent
+
+When a device config changes, the runbooks and design docs that describe it go out of date. `docs-from-change` reads a config commit and drafts a change note that says what changed, which doc lines are now wrong, and how to verify and roll back. A person approves, edits or rejects every note before it is saved.
+
+```
+config commit
+  → 1. read the change      git diff + the existing config parser        (code)
+  → 2. find the docs        names from the changed lines, matched in docs (code)
+  → 3. draft the note       one short Claude Code call, JSON schema       (Claude)
+  → 4. check the style      Vale with the Microsoft style, 1 revision max (code + Claude)
+  → 5. approve/edit/reject  saved to docs/changes/, logged to reports/    (person)
+```
+
+Plain code does every step it can, and Claude only writes. That keeps each run small, makes steps 1, 2 and 4 testable with no model at all, and shows why each doc was picked.
+
+**Run it**
+
+```bash
+brew install vale && vale sync           # one time: style rules
+python -m netdocs docs-from-change --dry-run   # docs found + prompt, no Claude call
+python -m netdocs docs-from-change             # draft, Vale, approve (make docs-change)
+```
+
+The draft comes from `claude -p` (Claude Code in non-interactive mode), so it runs on the Claude account signed in to Claude Code, with no API key. Each run is one call, plus one more only when Vale finds errors or warnings (`--no-revise` skips it). Tools and MCP servers are switched off for the call and the prompt holds only the changed lines and short doc excerpts.
+
+**Example:** raising the Lumen backup peer's local preference on LON-DC01-RTR01 from 150 to 170 picks DD-003 first, because its local-preference table still says 150 (line 93).
+
+**What gets measured:** every decision goes to `reports/doc_decisions.jsonl` (approved, edited or rejected, Vale counts before and after, Claude calls). The share of notes approved without edits is the headline metric for the evaluation set planned next.
+
+**Limits:** the doc finder matches names, not meaning, so a doc that describes a change only in other words can be missed. The note suggests doc edits; it does not make them yet.
+
+## 10. Roadmap
 
 1. **Neighbouring-chunk context.** When a retrieved chunk is from the middle of a config block or runbook procedure, fetch the preceding and following chunks to give the LLM fuller context.
 2. **Docker and CI.** A `Dockerfile` for the API and a GitHub Actions workflow running `pytest` and `make eval` (retrieval metrics only, no LLM calls) on every push to `main`.

@@ -11,6 +11,7 @@ Sub-commands::
                                                [--top-k N]
     python -m netdocs eval [--top-k N] [--out PATH] [--threshold FLOAT]
     python -m netdocs agent "your question here" [--max-steps N] [--approve]
+    python -m netdocs docs-from-change [--commit REV] [--dry-run] [--no-revise]
 """
 
 import argparse
@@ -192,6 +193,31 @@ def _parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         type=Path,
         default=None,
         help="Path for the Markdown report (default: reports/eval_report.md)",
+    )
+
+    # --- docs-from-change ---
+    dfc = sub.add_parser(
+        "docs-from-change",
+        help="Draft a change note for a config commit, check it with Vale, then ask you to approve",
+    )
+    dfc.add_argument("--commit", default="HEAD", help="Commit to read (default: HEAD)")
+    dfc.add_argument("--repo", type=Path, default=Path("."), help="Repository root (default: .)")
+    dfc.add_argument(
+        "--dry-run",
+        action="store_true",
+        help="Show the changed blocks, the docs found and the prompt; make no Claude call",
+    )
+    dfc.add_argument(
+        "--no-revise",
+        dest="revise",
+        action="store_false",
+        help="Skip the second Claude call that fixes Vale findings (halves usage)",
+    )
+    dfc.add_argument("--model", default="sonnet", help="Claude Code model alias (default: sonnet)")
+    dfc.add_argument(
+        "--effort",
+        default="low",
+        help="Claude Code effort level; 'none' to leave it unset (default: low)",
     )
 
     return parser.parse_args(argv)  # type: ignore[return-value]
@@ -600,6 +626,29 @@ def cmd_agent(args: argparse.Namespace) -> int:
     return 1 if result.aborted else 0
 
 
+def cmd_docs_from_change(args: argparse.Namespace) -> int:
+    """Turn a config commit into a reviewed change note."""
+    from netdocs.changes.drafter import DraftError
+    from netdocs.changes.workflow import Options, run
+
+    effort = None if str(args.effort).lower() == "none" else args.effort
+    try:
+        return run(
+            Options(
+                repo=args.repo,
+                commit=args.commit,
+                revise=args.revise,
+                dry_run=args.dry_run,
+                model=args.model,
+                effort=effort,
+            ),
+            console=console,
+        )
+    except (DraftError, RuntimeError) as exc:
+        console.print(f"[red]{exc}[/]")
+        return 1
+
+
 def main(argv: list[str] | None = None) -> None:
     """CLI entry point."""
     args = _parse_args(argv)
@@ -611,6 +660,8 @@ def main(argv: list[str] | None = None) -> None:
         sys.exit(cmd_eval(args))
     elif args.command == "agent":
         sys.exit(cmd_agent(args))
+    elif args.command == "docs-from-change":
+        sys.exit(cmd_docs_from_change(args))
 
 
 if __name__ == "__main__":

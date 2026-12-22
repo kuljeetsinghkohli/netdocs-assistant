@@ -1,4 +1,4 @@
-.PHONY: ingest eval serve api ui lint test
+.PHONY: ingest eval serve api ui lint test docs-change docs-change-dry
 
 # ---- Ingestion -------------------------------------------------------
 ingest:
@@ -27,3 +27,14 @@ test:
 # ---- Lint -------------------------------------------------------------
 lint:
 	python -m py_compile src/netdocs/**/*.py && echo "Syntax OK"
+
+# ---- Change-to-docs agent -------------------------------------------
+#  Drafts a change note for the latest config commit (one claude -p call),
+#  checks it with Vale and asks you to approve. COMMIT=<rev> to pick another.
+COMMIT ?= HEAD
+docs-change:
+	python -m netdocs docs-from-change --commit $(COMMIT)
+
+#  Same, but stops before calling Claude: shows the docs found and the prompt.
+docs-change-dry:
+	python -m netdocs docs-from-change --commit $(COMMIT) --dry-run
